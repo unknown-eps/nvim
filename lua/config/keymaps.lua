@@ -210,23 +210,213 @@ if not vim.g.vscode then
     vim.keymap.set("n", key, "<Nop>", { desc = "Arrow movement disabled in Normal mode" })
   end
 
+  -- An editor window is a regular split showing a file (or a new, unnamed file). Not the
+  -- explorer sidebar, quickfix, help, Noice, or terminals.
+  local function is_editor(win)
+    local buf = vim.api.nvim_win_get_buf(win)
+    return vim.api.nvim_win_get_config(win).relative == "" and vim.bo[buf].buftype == ""
+  end
+
+  -- Run fn with win as the current window, without triggering autocmds (the explorer
+  -- reacts to focus changes). Unlike nvim_win_call, this also uses win's :lcd directory.
+  local function in_win(win, fn)
+    local current = vim.api.nvim_get_current_win()
+    if win == current then
+      return pcall(fn)
+    end
+    vim.cmd("noautocmd call win_gotoid(" .. win .. ")")
+    local result = { pcall(fn) }
+    if vim.api.nvim_win_is_valid(current) then
+      vim.cmd("noautocmd call win_gotoid(" .. current .. ")")
+    end
+    return unpack(result)
+  end
+
+  -- Save As for a buffer with no file name. Paths and Tab completion are relative to the
+  -- editor window's working directory (it may have an :lcd), even while the explorer
+  -- has focus.
+  local function save_as(buf, win)
+    local ok, name = in_win(win, function()
+      return vim.fn.input("Save as: ", "", "file")
+    end)
+    if not ok or vim.trim(name) == "" then
+      return false
+    end
+    -- File completion inserts escaped names ("some\ dir/"); unescape before resolving.
+    -- Only expand a leading ~ here: collapsing ".." would ignore symlinks, so leave that
+    -- to the filesystem.
+    name = name:gsub("\\(.)", "%1")
+    if name:sub(1, 2) == "~/" then
+      local home = vim.uv.os_homedir()
+      if not home or home == "" then
+        vim.notify("Can't expand ~: no home directory. Enter a full path.", vim.log.levels.ERROR)
+        return false
+      end
+      name = home .. name:sub(2)
+    end
+    if name:sub(1, 1) ~= "/" then
+      name = vim.fn.getcwd(win) .. "/" .. name
+    end
+    local written, err = pcall(vim.api.nvim_buf_call, buf, function()
+      vim.cmd.write(vim.fn.fnameescape(name))
+    end)
+    if not written then
+      vim.notify(tostring(err), vim.log.levels.ERROR)
+    end
+    -- Declining "Overwrite existing file?" doesn't raise an error, so check it was saved.
+    return written and not vim.bo[buf].modified
+  end
+
+  -- Ask about unsaved changes before closing a file. Snacks' own prompt can't save a
+  -- buffer with no file name (E32), so this handles that with Save As.
+  -- Returns "clean", "saved", "discard", or nil when cancelled.
+  local function confirm_close(buf, win)
+    if not vim.bo[buf].modified then
+      return "clean"
+    end
+    local name = vim.api.nvim_buf_get_name(buf)
+    local label = name == "" and "Untitled" or vim.fn.fnamemodify(name, ":~:.")
+    local ok, choice = pcall(vim.fn.confirm, ("Save changes to %q?"):format(label), "&Yes\n&No\n&Cancel")
+    if not ok or choice == 0 or choice == 3 then
+      return nil
+    elseif choice == 2 then
+      return "discard"
+    elseif name == "" then
+      return save_as(buf, win) and "saved" or nil
+    end
+    local written, err = pcall(vim.api.nvim_buf_call, buf, function()
+      vim.cmd.write()
+    end)
+    if not written then
+      vim.notify(tostring(err), vim.log.levels.ERROR)
+      return nil
+    end
+    -- Declining a prompt (e.g. "write anyway?" for a read-only file) doesn't raise an
+    -- error, so check the buffer was actually saved before closing it.
+    return not vim.bo[buf].modified and "saved" or nil
+  end
+
+  -- Run fn after the user chose to discard buf's changes. Clear the modified flag first
+  -- so nothing prompts or autowrites the changes, and restore it if buf survives
+  -- (e.g. quitting was cancelled at another buffer's prompt).
+  local function discarding(buf, discard, fn)
+    if discard then
+      vim.bo[buf].modified = false
+    end
+    local ok, err = pcall(fn)
+    if discard and vim.api.nvim_buf_is_loaded(buf) then
+      vim.bo[buf].modified = true
+    end
+    if not ok then
+      vim.notify(tostring(err), vim.log.levels.ERROR)
+    end
+  end
+
   vim.keymap.set("n", "<C-w>q", function()
-    local splits = 0
-    for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
-      if vim.api.nvim_win_get_config(win).relative == "" then
-        splits = splits + 1
+    -- Like VS Code's Ctrl+W: act on the editor, even while a Snacks picker (e.g. the
+    -- <leader>E explorer sidebar) has focus. The picker's main window is its editor.
+    local target = vim.api.nvim_get_current_win()
+    for _, picker in ipairs(Snacks.picker.get()) do
+      if picker:is_focused() then
+        target = picker.main
+        if not (vim.api.nvim_win_is_valid(target) and is_editor(target)) then
+          target = vim.tbl_filter(is_editor, vim.api.nvim_tabpage_list_wins(0))[1] or target
+        end
+        break
       end
     end
-    if splits > 1 then
-      vim.api.nvim_win_close(0, false)
-    else
-      local buffers = vim.fn.getbufinfo({ buflisted = 1 })
-      if #buffers > 1 then
-        Snacks.bufdelete()
+
+    -- In a tool window (quickfix, help, terminal, ...), just close that window.
+    if not vim.api.nvim_win_is_valid(target) or not is_editor(target) then
+      local current = vim.api.nvim_get_current_win()
+      local splits = vim.tbl_filter(function(win)
+        return vim.api.nvim_win_get_config(win).relative == ""
+      end, vim.api.nvim_tabpage_list_wins(0))
+      if #splits == 1 and splits[1] == current then
+        -- It's the tab's only window: close the tab, or quit on the last tab.
+        vim.cmd(#vim.api.nvim_list_tabpages() > 1 and "confirm tabclose" or "confirm qall")
       else
-        -- Close the last window/tab, exiting Neovim when nothing remains.
-        vim.cmd("confirm quit")
+        local ok, err = pcall(vim.cmd.close)
+        if not ok then
+          vim.notify(tostring(err), vim.log.levels.ERROR)
+        end
       end
+      return
+    end
+
+    -- Count only editor windows, so the explorer or a quickfix list never takes over
+    -- the screen when the last editor window would otherwise close.
+    if #vim.tbl_filter(is_editor, vim.api.nvim_tabpage_list_wins(0)) > 1 then
+      local ok, err = pcall(vim.api.nvim_win_close, target, false)
+      if not ok then
+        vim.notify(tostring(err), vim.log.levels.ERROR)
+      end
+      return
+    end
+
+    local buf = vim.api.nvim_win_get_buf(target)
+    -- Other open files, most recent first. Terminals and other non-file buffers never
+    -- replace the closed file.
+    local files = vim.tbl_filter(function(info)
+      return info.bufnr ~= buf and vim.bo[info.bufnr].buftype == ""
+    end, vim.fn.getbufinfo({ buflisted = 1 }))
+    table.sort(files, function(a, b)
+      return a.lastused > b.lastused
+    end)
+
+    if #files > 0 then
+      -- Close the file everywhere it's shown (other splits and tabs too).
+      local choice = confirm_close(buf, target)
+      if not choice then
+        return
+      end
+      discarding(buf, choice == "discard", function()
+        -- Show another file in each window first, so Snacks.bufdelete never picks a
+        -- terminal: that window's alternate file if it has one, else the most recent.
+        for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+          local alt = vim.api.nvim_win_call(win, function()
+            return vim.fn.bufnr("#")
+          end)
+          local usable = alt > 0 and alt ~= buf and vim.bo[alt].buflisted and vim.bo[alt].buftype == ""
+          vim.api.nvim_win_set_buf(win, usable and alt or files[1].bufnr)
+        end
+        Snacks.bufdelete({ buf = buf, force = true })
+      end)
+    elseif #vim.api.nvim_list_tabpages() > 1 then
+      -- Last file in this tab: close just the tab. With 'hidden' the buffer stays
+      -- loaded, so nothing is lost and there's nothing to ask. Otherwise it's unloaded
+      -- unless another tab shows it, so ask first (:confirm tabclose can't Save As).
+      local tab = vim.api.nvim_get_current_tabpage()
+      local elsewhere = vim.tbl_filter(function(win)
+        return vim.api.nvim_win_get_tabpage(win) ~= tab
+      end, vim.fn.win_findbuf(buf))
+      -- A buffer's own 'bufhidden' overrides the global 'hidden'.
+      local bufhidden = vim.bo[buf].bufhidden
+      local unloads = #elsewhere == 0
+        and (bufhidden == "" and not vim.o.hidden or vim.tbl_contains({ "unload", "delete", "wipe" }, bufhidden))
+      local choice = "clean"
+      if unloads then
+        choice = confirm_close(buf, target)
+      end
+      if not choice then
+        return
+      end
+      discarding(buf, choice == "discard", function()
+        vim.cmd("confirm tabclose")
+      end)
+    else
+      -- Last file: exit Neovim. :confirm qall handles named files itself, but can't save
+      -- an unnamed one, so ask about that here first.
+      local choice = "clean"
+      if vim.bo[buf].modified and vim.api.nvim_buf_get_name(buf) == "" then
+        choice = confirm_close(buf, target)
+        if not choice then
+          return
+        end
+      end
+      discarding(buf, choice == "discard", function()
+        vim.cmd("confirm qall")
+      end)
     end
   end, { desc = "Close split, buffer, or Neovim" })
 
