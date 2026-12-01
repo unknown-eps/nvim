@@ -200,10 +200,471 @@ if not vim.g.vscode then
     end
   end, { desc = "Toggle maximized terminal" })
 
-  for _, key in ipairs({ "<C-~>", "<C-`>" }) do
-    vim.keymap.set({ "n", "t" }, key, function()
-      Snacks.terminal.focus(nil, { cwd = LazyVim.root() })
-    end, { desc = "Toggle terminal (Root Dir)" })
+  -- Terminal panel, like VS Code's: the Snacks terminals split at the bottom (not floating ones
+  -- such as the maximized terminal or lazygit) are stacked there and shown/hidden together.
+  -- Their order is a per-buffer rank: given in creation order, swapped by Ctrl+Shift+PageUp/Down.
+  local last_rank = 0
+  local function panel_terminals()
+    local terms = vim.tbl_filter(function(term)
+      local info = vim.b[term.buf].snacks_terminal
+      return info and info.cmd == nil and term.opts.position == "bottom"
+    end, Snacks.terminal.list())
+    table.sort(terms, function(a, b)
+      return a.id < b.id
+    end)
+    for _, term in ipairs(terms) do
+      if not vim.b[term.buf].panel_rank then
+        last_rank = last_rank + 1
+        vim.b[term.buf].panel_rank = last_rank
+      end
+      -- After opening a bottom split, Snacks evens out the widths of all of them, as they'd
+      -- be side by side. Stacked, that would only resize the windows next to the panel.
+      term.equalize = function() end
+    end
+    table.sort(terms, function(a, b)
+      return vim.b[a.buf].panel_rank < vim.b[b.buf].panel_rank
+    end)
+    return terms
+  end
+
+  -- The panel terminals shown in the current tab page.
+  local function visible_panel_terminals()
+    return vim.tbl_filter(function(term)
+      return term:on_current_tab()
+    end, panel_terminals())
+  end
+
+  local function visible_panel_wins()
+    return vim.tbl_map(function(term)
+      return term.win
+    end, visible_panel_terminals())
+  end
+
+  local last_terminal ---@type snacks.win? Focused again when the panel reopens.
+
+  -- The window (and Insert mode) the panel was opened from, so hiding it goes back there,
+  -- the way VS Code returns focus to the editor.
+  local return_to ---@type { win: integer, buf: integer, insert: boolean, cursor: integer[], at_eol: boolean }?
+  local function leave_editor()
+    if vim.b.snacks_terminal then
+      return
+    end
+    local win = vim.api.nvim_get_current_win()
+    local cursor = vim.api.nvim_win_get_cursor(win)
+    return_to = {
+      win = win,
+      buf = vim.api.nvim_win_get_buf(win),
+      insert = vim.api.nvim_get_mode().mode:sub(1, 1) == "i",
+      cursor = cursor,
+      at_eol = cursor[2] >= #vim.api.nvim_get_current_line(),
+    }
+  end
+
+  local function return_to_editor(target)
+    if not (target and vim.api.nvim_win_is_valid(target.win)) then
+      return
+    end
+    vim.api.nvim_set_current_win(target.win)
+    if target.insert then
+      -- Deferred: leaving Terminal mode would otherwise cancel the startinsert.
+      vim.schedule(function()
+        if vim.api.nvim_get_current_win() ~= target.win then
+          return
+        end
+        if target.at_eol then
+          vim.cmd("startinsert!")
+        else
+          pcall(vim.api.nvim_win_set_cursor, target.win, target.cursor)
+          vim.cmd.startinsert()
+        end
+      end)
+    end
+  end
+
+  -- Hide the terminal in the current window if it's floating (the maximized terminal).
+  local function hide_current_float()
+    local buf = vim.api.nvim_get_current_buf()
+    for _, term in ipairs(Snacks.terminal.list()) do
+      if term.buf == buf and term.opts.position == "float" then
+        term:hide()
+      end
+    end
+  end
+
+  -- Screen lines the visible panel spans, from the first terminal's winbar to the last
+  -- terminal's bottom line (nil if hidden). Looks at the windows themselves: while Snacks
+  -- hides a terminal, it has already forgotten its window when WinClosed runs.
+  local function is_panel_win(win)
+    return vim.w[win].snacks_win ~= nil
+      and vim.b[vim.api.nvim_win_get_buf(win)].panel_rank ~= nil
+      and vim.api.nvim_win_get_config(win).relative == ""
+  end
+
+  local function panel_span()
+    local top, bottom
+    for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      if is_panel_win(win) then
+        local info = vim.fn.getwininfo(win)[1]
+        local first, last = info.winrow - info.winbar, info.winrow + info.height - 1
+        top, bottom = math.min(top or first, first), math.max(bottom or last, last)
+      end
+    end
+    return top and bottom - top + 1
+  end
+
+  -- The panel's height, kept when terminals are added, closed or moved and across hide/show,
+  -- so it only changes when you resize it yourself (like VS Code's panel).
+  local panel_lines ---@type integer?
+  local capped_lines ---@type integer? The smaller height used when the screen was too small.
+  local function remember_panel_height()
+    local span = panel_span()
+    if span and span ~= capped_lines then
+      panel_lines = span
+    end
+  end
+
+  -- A window whose height is that of the layout frame just above win (the editor windows
+  -- over the panel), or nil.
+  local function window_above(win)
+    local function find(node)
+      if node[1] == "leaf" then
+        return nil
+      end
+      for i, child in ipairs(node[2]) do
+        if child[1] == "leaf" and child[2] == win then
+          local frame = node[1] == "col" and node[2][i - 1]
+          if frame and frame[1] == "leaf" then
+            return frame[2]
+          end
+          -- Editor windows side by side: any of them sets the height of the whole row.
+          for _, sibling in ipairs(frame and frame[1] == "row" and frame[2] or {}) do
+            if sibling[1] == "leaf" then
+              return sibling[2]
+            end
+          end
+          return false
+        end
+        local found = find(child)
+        if found ~= nil then
+          return found
+        end
+      end
+    end
+    return find(vim.fn.winlayout()) or nil
+  end
+
+  -- With 'equalalways', each split or close also evens out window sizes. While fn shows or
+  -- rearranges panel terminals, allow that only for widths, and keep the other windows
+  -- (e.g. editor splits you sized, the explorer) out of it.
+  local layout_busy = 0 -- > 0 while keep_layout runs (see the WinEnter autocmd).
+  local function keep_layout(fn)
+    layout_busy = layout_busy + 1
+    local eadirection = vim.o.eadirection
+    vim.o.eadirection = "hor"
+    local panel = {} ---@type table<integer, boolean>
+    for _, win in ipairs(visible_panel_wins()) do
+      panel[win] = true
+    end
+    local winfixwidth = {} ---@type table<integer, boolean>
+    for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      if not panel[win] and vim.api.nvim_win_get_config(win).relative == "" then
+        winfixwidth[win] = vim.wo[win].winfixwidth
+        vim.wo[win].winfixwidth = true
+      end
+    end
+    local ok, err = pcall(fn)
+    for win, fixed in pairs(winfixwidth) do
+      if vim.api.nvim_win_is_valid(win) then
+        vim.wo[win].winfixwidth = fixed
+      end
+    end
+    vim.o.eadirection = eadirection
+    layout_busy = layout_busy - 1
+    if not ok then
+      error(err, 0)
+    end
+  end
+
+  -- Snacks puts each new split terminal to the right of the first one; instead stack them
+  -- top to bottom in panel order (like tmux's split-window -v), and split the panel's
+  -- height evenly between them.
+  local function arrange_panel()
+    local wins = visible_panel_wins()
+    panel_lines = panel_lines or panel_span() -- First time: the height Snacks gives one terminal.
+    if #wins == 0 then
+      return
+    end
+    keep_layout(function()
+      for i = 2, #wins do
+        vim.fn.win_splitmove(wins[i], wins[i - 1], { vertical = false, rightbelow = true })
+      end
+      -- Resizing a window takes lines from (or gives them to) the windows below it first.
+      -- So resize the editor window just above the panel to put the editor/panel boundary
+      -- back, then resize the terminals from the top so they share the panel evenly.
+      -- (Heights here include the winbar, like nvim_win_set_height. Snacks gives its splits
+      -- 'winfixheight', which would stop lines moving between them, so lift it meanwhile.)
+      for _, win in ipairs(wins) do
+        vim.wo[win].winfixheight = false
+      end
+      local ok, err = pcall(function()
+        local above = window_above(wins[1])
+        local lines = panel_lines
+        if above then
+          local above_height = vim.api.nvim_win_get_height(above)
+          -- If the screen got smaller, still leave the editor a few lines (but keep wanting
+          -- the full height for when it grows back).
+          lines = math.min(lines, panel_span() + above_height - math.min(above_height, 5))
+          vim.api.nvim_win_set_height(above, math.max(above_height + panel_span() - lines, 1))
+        end
+        capped_lines = lines < panel_lines and panel_span() or nil
+        lines = panel_span() - (#wins - 1) -- Minus the separator lines between terminals.
+        for i = 1, #wins - 1 do -- The last one gets whatever is left.
+          local height = math.floor(lines / #wins) + (i <= lines % #wins and 1 or 0)
+          vim.api.nvim_win_set_height(wins[i], math.max(height, 1))
+        end
+      end)
+      for _, win in ipairs(wins) do
+        if vim.api.nvim_win_is_valid(win) then
+          vim.wo[win].winfixheight = true
+        end
+      end
+      if not ok then
+        error(err, 0)
+      end
+    end)
+  end
+
+  -- Show all panel terminals in the current tab page, stacked. There's one panel: if it's
+  -- open in another tab page, it moves here.
+  local function show_panel()
+    remember_panel_height()
+    local terms = panel_terminals()
+    keep_layout(function()
+      for _, term in ipairs(terms) do
+        if term:win_valid() and not term:on_current_tab() then
+          term:hide()
+        end
+        term:show()
+      end
+      arrange_panel()
+    end)
+    return terms
+  end
+
+  -- When a panel terminal's window closes on its own (exit, :q, q), close the gap: remember
+  -- the panel's height before the first window of a batch goes, restack the rest after.
+  local group = vim.api.nvim_create_augroup("terminal_panel", { clear = true })
+  local restack_pending = false
+  vim.api.nvim_create_autocmd("WinClosed", {
+    group = group,
+    callback = function(args)
+      local win = tonumber(args.match)
+      if restack_pending or not (win and vim.api.nvim_win_is_valid(win) and is_panel_win(win)) then
+        return
+      end
+      restack_pending = true
+      local tab = vim.api.nvim_win_get_tabpage(win)
+      if tab == vim.api.nvim_get_current_tabpage() then
+        remember_panel_height()
+      end
+      vim.schedule(function()
+        restack_pending = false
+        -- Restack in the tab page the window was in; the panel may be open in another one.
+        -- (Through that tab's current window, so its focus doesn't change.)
+        if vim.api.nvim_tabpage_is_valid(tab) then
+          pcall(vim.api.nvim_win_call, vim.api.nvim_tabpage_get_win(tab), arrange_panel)
+        end
+      end)
+    end,
+  })
+
+  -- Forget where the panel was opened from once you move to another window some other way
+  -- (mouse, Ctrl+K, ...), so Ctrl+` doesn't take you back somewhere stale. Not while the
+  -- panel is being shown: Snacks opens a terminal's window with the current buffer in it
+  -- first, which would look like entering an editor window.
+  vim.api.nvim_create_autocmd("WinEnter", {
+    group = group,
+    callback = function()
+      if layout_busy == 0 and not vim.b.snacks_terminal and vim.api.nvim_win_get_config(0).relative == "" then
+        return_to = nil
+      end
+    end,
+  })
+
+  -- Snacks can't close the last window. Before hiding the terminals of a tab page that has
+  -- no other window, open one with the file the panel was opened from (or the alternate
+  -- file, or an empty one).
+  -- Returns true if it had to.
+  local function keep_a_window(target)
+    for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      local buf = vim.api.nvim_win_get_buf(win)
+      if vim.api.nvim_win_get_config(win).relative == "" and not vim.b[buf].snacks_terminal then
+        return false
+      end
+    end
+    local alternate = vim.fn.bufnr("#")
+    local buf = target and vim.api.nvim_buf_is_valid(target.buf) and target.buf
+      or alternate > 0 and vim.bo[alternate].buflisted and not vim.b[alternate].snacks_terminal and alternate
+      or nil
+    -- noautocmd: don't let the terminal (shown in the new window at first) start Terminal mode.
+    vim.cmd("noautocmd topleft split")
+    if buf then
+      vim.api.nvim_win_set_buf(0, buf)
+    else
+      vim.cmd.enew()
+    end
+    return true
+  end
+
+  -- Ctrl+`: from a terminal, hide the panel and go back; otherwise open it (or move focus to
+  -- it if it's already visible) on the terminal used last. Works in every mode, like VS Code.
+  local function toggle_terminal()
+    if vim.b.snacks_terminal then
+      local target = return_to -- Hiding enters another window, which clears return_to.
+      remember_panel_height()
+      local buf = vim.api.nvim_get_current_buf()
+      local terms = panel_terminals()
+      for _, term in ipairs(terms) do
+        if term.buf == buf then
+          last_terminal = term
+        end
+      end
+      hide_current_float()
+      local only_terminals = keep_a_window(target)
+      for _, term in ipairs(terms) do
+        term:hide()
+      end
+      if only_terminals then
+        -- The terminals filled the screen (e.g. after :only); don't keep that as the panel
+        -- height, start over from the default next time.
+        panel_lines = nil
+      end
+      return_to_editor(target)
+      return
+    end
+    leave_editor()
+    local terms = show_panel()
+    if #terms == 0 then
+      keep_layout(function()
+        last_terminal = Snacks.terminal.get(nil, { cwd = LazyVim.root(), count = 1 })
+        arrange_panel()
+      end)
+      return
+    end
+    local target = vim.tbl_contains(terms, last_terminal) and last_terminal or terms[#terms]
+    target:focus()
+  end
+
+  -- The directory the shell in a terminal is in now (it may have cd'd since it started).
+  -- Falls back to where it started (e.g. if that directory was deleted since).
+  local function terminal_cwd(buf)
+    local pid = vim.b[buf].terminal_job_pid
+    local cwd = pid and vim.uv.fs_readlink(("/proc/%d/cwd"):format(pid))
+    if cwd and vim.fn.isdirectory(cwd) == 1 then
+      return cwd
+    end
+    return vim.b[buf].snacks_terminal.cwd
+  end
+
+  -- Ctrl+Shift+` (Ctrl+~): open another terminal below the others and focus it, like
+  -- VS Code's "New Terminal". From a terminal, it starts in the directory that shell is in;
+  -- otherwise in dir (default: the project root).
+  local function new_terminal(dir)
+    local in_terminal = vim.b.snacks_terminal ~= nil
+    local cwd = in_terminal and terminal_cwd(vim.api.nvim_get_current_buf()) or dir or LazyVim.root()
+    if in_terminal then
+      hide_current_float()
+    else
+      leave_editor()
+    end
+    show_panel()
+    -- Snacks tells terminals apart by directory and count (shown in the winbar as "count:");
+    -- use a count no other terminal has, so every number is unique.
+    local used = {} ---@type table<integer, boolean>
+    for _, term in ipairs(Snacks.terminal.list()) do
+      used[vim.b[term.buf].snacks_terminal.id] = true
+    end
+    local count = 1
+    while used[count] do
+      count = count + 1
+    end
+    keep_layout(function()
+      last_terminal = Snacks.terminal.get(nil, { cwd = cwd, count = count })
+      arrange_panel()
+    end)
+    last_terminal:focus()
+  end
+
+  -- LazyVim's Ctrl+/ and <leader>ft toggle a single terminal; make them toggle the panel too,
+  -- and <leader>fT open a panel terminal in the current directory. (Its Terminal-mode Ctrl+/
+  -- that hides just the current terminal is turned off in plugins/terminal.lua.)
+  vim.keymap.set({ "n", "i", "x", "s", "t" }, "<C-`>", toggle_terminal, { desc = "Toggle terminal panel" })
+  vim.keymap.set({ "n", "t" }, "<C-/>", toggle_terminal, { desc = "Toggle terminal panel" })
+  vim.keymap.set({ "n", "t" }, "<C-_>", toggle_terminal, { desc = "which_key_ignore" })
+  vim.keymap.set("n", "<leader>ft", toggle_terminal, { desc = "Toggle terminal panel" })
+  vim.keymap.set("n", "<leader>fT", function()
+    new_terminal(vim.fn.getcwd())
+  end, { desc = "New terminal (cwd)" })
+  vim.keymap.set({ "n", "t" }, "<C-~>", function()
+    new_terminal()
+  end, { desc = "New terminal" })
+
+  -- The visible panel terminals and the position of the current one, if one is focused.
+  local function current_panel_terminal()
+    local buf = vim.api.nvim_get_current_buf()
+    local terms = visible_panel_terminals()
+    for i, term in ipairs(terms) do
+      if term.buf == buf then
+        return terms, i
+      end
+    end
+  end
+
+  -- Ctrl+PageUp/PageDown: focus the previous/next terminal, wrapping around, like VS Code.
+  local function focus_terminal(offset)
+    local terms, i = current_panel_terminal()
+    if not i then
+      return
+    end
+    last_terminal = terms[(i - 1 + offset) % #terms + 1]
+    last_terminal:focus()
+  end
+
+  -- Ctrl+Shift+PageUp/PageDown: move the current terminal up/down in the panel.
+  local function move_terminal(offset)
+    local terms, i = current_panel_terminal()
+    if not (i and terms[i + offset]) then
+      return
+    end
+    local terminal_mode = vim.api.nvim_get_mode().mode == "t"
+    local this, other = vim.b[terms[i].buf], vim.b[terms[i + offset].buf]
+    this.panel_rank, other.panel_rank = other.panel_rank, this.panel_rank
+    remember_panel_height()
+    arrange_panel()
+    terms[i]:focus()
+    if terminal_mode then
+      vim.cmd.startinsert()
+    end
+  end
+
+  -- These act only in a panel terminal; elsewhere the keys keep their usual meaning (in other
+  -- terminals they go to the program, in Normal mode Ctrl+PageUp/PageDown switch tab pages).
+  for lhs, action in pairs({
+    ["<C-PageUp>"] = { focus_terminal, -1, "Focus previous terminal" },
+    ["<C-PageDown>"] = { focus_terminal, 1, "Focus next terminal" },
+    ["<C-S-PageUp>"] = { move_terminal, -1, "Move terminal up" },
+    ["<C-S-PageDown>"] = { move_terminal, 1, "Move terminal down" },
+  }) do
+    vim.keymap.set({ "n", "t" }, lhs, function()
+      if not current_panel_terminal() then
+        return lhs
+      end
+      -- Expression mappings can't change windows, so act right after.
+      vim.schedule(function()
+        action[1](action[2])
+      end)
+      return ""
+    end, { expr = true, desc = action[3] })
   end
 
   for _, key in ipairs({ "<Up>", "<Down>", "<Left>", "<Right>" }) do

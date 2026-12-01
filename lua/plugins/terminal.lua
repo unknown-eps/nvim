@@ -8,6 +8,9 @@ return {
       win = {
         keys = {
           nav_l = false,
+          -- Ctrl+/ toggles the whole terminal panel instead (config/keymaps.lua).
+          hide_slash = false,
+          hide_underscore = false,
         },
       },
     },
