@@ -12,8 +12,14 @@ if vim.g.vscode then
 
   -- Let VS Code skip folded lines instead of revealing Neovim's hidden cursor.
   -- Like LazyVim: visible rows without a count, real lines with a count.
+  -- While a macro replays, move Neovim's own cursor instead: VS Code would only move it
+  -- after the whole macro has run, so every repeat would act on the same line.
   for key, direction in pairs({ j = "down", k = "up" }) do
     vim.keymap.set("n", key, function()
+      if vim.fn.reg_executing() ~= "" then
+        vim.cmd("normal! " .. vim.v.count1 .. key)
+        return
+      end
       vscode.action("cursorMove", {
         args = { to = direction, by = vim.v.count == 0 and "wrappedLine" or "foldedLine", value = vim.v.count1 },
       })
