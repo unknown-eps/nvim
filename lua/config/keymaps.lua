@@ -907,3 +907,18 @@ if not vim.g.vscode then
     definition_in("vsplit")
   end, { desc = "Definition in vertical split" })
 end
+
+-- Normal-mode Esc also clears Neovim's built-in multicursors (Q, zq, ...), like it clears
+-- multicursor.nvim's. Their own key, Ctrl-L, is LazyVim's "go to right window".
+-- Wraps the Esc mapping set above (LazyVim's search clearing etc. keeps working).
+do
+  local escape = vim.fn.maparg("<Esc>", "n", false, true)
+  local multicursor = vim.api.nvim_create_namespace("nvim.multicursor")
+  vim.keymap.set("n", "<Esc>", function()
+    vim.api.nvim_buf_clear_namespace(0, multicursor, 0, -1)
+    if escape.callback then
+      return escape.callback()
+    end
+    return escape.rhs and vim.api.nvim_replace_termcodes(escape.rhs, true, true, true) or "<Esc>"
+  end, { expr = true, desc = (escape.desc or "Escape") .. ", clear multicursors" })
+end
