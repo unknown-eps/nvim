@@ -92,4 +92,42 @@ if vim.g.vscode then
   vim.schedule(function()
     update_mode_name()
   end)
+
+  -- Highlights that are invisible or barely visible in VS Code. Colorschemes don't load
+  -- here, vscode-neovim clears Visual (VS Code draws the main selection itself), and it
+  -- draws any cell whose highlight resolves to IncSearch/CurSearch/Search with VS Code's
+  -- faint find-match colors (setting: vscode-neovim.highlightGroups.highlights), so
+  -- changing those groups' colors in Neovim has no effect. Instead:
+  -- - Extra cursors: Neovim's built-in ones (Q, zq, ...) use MCursor, which links to
+  --   CurSearch; draw them like multicursor.nvim's (gl, ga, ...): reverse.
+  -- - Extra selections (MCursorVisual, multicursor.nvim's MultiCursorVisual) link to the
+  --   cleared Visual. VS Code's settings.json maps both to the theme's selection color
+  --   (vscode-neovim.highlightGroups.highlights), so they look like the main selection,
+  --   keep syntax colors and follow light/dark themes. The color here is a fallback, used
+  --   where a selection overlaps another non-reverse highlight (e.g. a search match) or
+  --   without that setting: Bearded Theme Solarized Light's selection, #2aa1984d on #fdf6e3.
+  -- - The yank flash and mini.surround's gsh use IncSearch; give them their own group,
+  --   colored like the terminal colorscheme's IncSearch.
+  local function visible_highlights()
+    vim.api.nvim_set_hl(0, "MCursor", { reverse = true })
+    vim.api.nvim_set_hl(0, "MCursorVisual", { bg = "#BDDCCC" })
+    vim.api.nvim_set_hl(0, "MultiCursorVisual", { bg = "#BDDCCC" })
+    vim.api.nvim_set_hl(0, "VSCodeOperatorFlash", { fg = "#073642", bg = "#8CCBD9" })
+    vim.api.nvim_set_hl(0, "MiniSurround", { link = "VSCodeOperatorFlash" })
+  end
+  vim.api.nvim_create_autocmd("ColorScheme", {
+    group = vim.api.nvim_create_augroup("vscode_visible_highlights", { clear = true }),
+    callback = visible_highlights,
+    desc = "Visible cursors, selections and flashes in VS Code",
+  })
+  visible_highlights()
+
+  -- Replaces LazyVim's yank highlight (same group name; LazyVim's autocmds load first).
+  vim.api.nvim_create_autocmd("TextYankPost", {
+    group = vim.api.nvim_create_augroup("lazyvim_highlight_yank", { clear = true }),
+    callback = function()
+      (vim.hl.hl_op or vim.hl.on_yank)({ higroup = "VSCodeOperatorFlash" }) -- on_yank: Neovim < 0.13
+    end,
+    desc = "Highlight yanked text, visibly in VS Code",
+  })
 end
