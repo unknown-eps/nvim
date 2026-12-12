@@ -38,3 +38,12 @@ elseif vim.fn.executable("wl-copy") == 0 and vim.fn.executable("xclip") == 0 and
     paste = { ["+"] = paste, ["*"] = paste },
   }
 end
+
+-- Images in tmux: Snacks asks tmux for the outer terminal, gets WezTerm's TERM
+-- (xterm-256color), and decides images aren't supported. Tell it it's WezTerm.
+if vim.env.TMUX and not vim.env.SNACKS_WEZTERM then
+  local client = vim.fn.system({ "tmux", "display-message", "-p", "#{client_termtype}" })
+  if client:find("^WezTerm") then
+    vim.env.SNACKS_WEZTERM = "1"
+  end
+end
